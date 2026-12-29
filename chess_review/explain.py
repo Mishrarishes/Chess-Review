@@ -1,26 +1,18 @@
-"""Ask Claude to turn verified engine facts into plain-English explanations."""
+"""Ask a language model to turn verified engine facts into plain-English explanations."""
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from typing import Any
 
-import anthropic
-
+from . import models
 from .facts import CriticalMoment
+from .models import DEFAULT_MODEL, ExplainError, UnusableAnswer
 
 log = logging.getLogger(__name__)
-
-MODEL = "claude-opus-5-5"
-# List prices in USD per million tokens, used only for the rough cost estimate that gets logged.
-PRICE_IN, PRICE_OUT = 4.0, 20.0
-MAX_TOKENS = 32_000
-# If the model declines a request, the API retries it on a fallback model inside the same call.
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 # Piece moves, captures and castling. Plain pawn pushes ("e4") are left out because they read the same as square names.
 SAN_RE = re.compile(
@@ -80,23 +72,6 @@ OUTPUT_SCHEMA = {
 }
 
 
-class ExplainError(RuntimeError):
-    """The Claude API call failed or returned something unusable."""
-
-
-CREDENTIAL_ENV_VARS = (
-    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE",
-    "ANTHROPIC_IDENTITY_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE",
-)
-
-
-def credentials_available() -> bool:
-    """Cheap check so a missing key fails before the slow engine run. Mirrors where the SDK looks."""
-    if any(os.environ.get(name) for name in CREDENTIAL_ENV_VARS):
-        return True
-    return (Path.home() / ".config" / "anthropic").is_dir()  # profiles saved by `ant auth login`
-
-
 @dataclass(frozen=True)
 class GameContext:
     player: str
@@ -148,10 +123,6 @@ class Review:
             output_tokens=data.get("output_tokens", 0),
         )
 
-    @property
-    def estimated_cost_usd(self) -> float:
-        return (self.input_tokens * PRICE_IN + self.output_tokens * PRICE_OUT) / 1_000_000
-
 
 def unknown_moves(text: str, allowed: set[str]) -> list[str]:
     """Moves named in `text` that do not appear in the engine lines (or as a piece on the board)."""
@@ -162,7 +133,8 @@ def build_prompt(moments: list[CriticalMoment], ctx: GameContext) -> str:
     rating = f", rated {ctx.rating}" if ctx.rating else ""
     opponent_rating = f", rated {ctx.opponent_rating}" if ctx.opponent_rating else ""
     parts = [
-        f"Game: {ctx.player} (the student, playing {ctx.color}{rating}) against {ctx.opponent}{opponent_rating}. "
+        # No usernames: the model does not need them, and free-tier prompts may be used by the provider.
+        f"Game: the student (playing {ctx.color}{rating}) against an opponent{opponent_rating}. "
         f"Time control: {ctx.time_control}. Result for the student: {ctx.result}.",
         f"There are {len(moments)} critical moments. Return exactly one entry per moment, using its ply number.",
     ]
@@ -184,80 +156,52 @@ def build_prompt(moments: list[CriticalMoment], ctx: GameContext) -> str:
     return "\n\n".join(parts)
 
 
-def _final_text(content: list) -> str:
-    # With fallbacks, a declined attempt can leave partial text before a "fallback" block; keep only what follows it.
-    chunks: list[str] = []
-    for block in content:
-        if block.type == "fallback":
-            chunks = []
-        elif block.type == "text":
-            chunks.append(block.text)
-    return "".join(chunks)
+def _call(model: str, prompt: str, effort: str, client: Any = None) -> tuple[dict, int, int]:
+    answer = models.ask(model, system=SYSTEM_PROMPT, prompt=prompt, schema=OUTPUT_SCHEMA, effort=effort, client=client)
+    return _parse(answer.text, model), answer.input_tokens, answer.output_tokens
 
 
-def _call(client: anthropic.Anthropic | None, prompt: str, effort: str) -> tuple[dict, int, int]:
+def _parse(text: str, model: str) -> Any:
     try:
-        client = client or anthropic.Anthropic()
-        with client.beta.messages.stream(
-            model=MODEL,
-            max_tokens=MAX_TOKENS,
-            betas=[FALLBACK_BETA],
-            fallbacks="default",
-            system=SYSTEM_PROMPT,
-            thinking={"type": "adaptive"},
-            output_config={"effort": effort, "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
-            messages=[{"role": "user", "content": prompt}],
-        ) as stream:
-            response = stream.get_final_message()
-    except anthropic.AuthenticationError as e:
-        raise ExplainError("The Claude API rejected the key. Set ANTHROPIC_API_KEY to a valid key.") from e
-    except anthropic.PermissionDeniedError as e:
-        raise ExplainError(f"This API key is not allowed to use {MODEL}.") from e
-    except anthropic.NotFoundError as e:
-        raise ExplainError(f"Model {MODEL} was not found for this account.") from e
-    except anthropic.RateLimitError as e:
-        raise ExplainError("Rate-limited by the Claude API; wait a minute and retry.") from e
-    except anthropic.BadRequestError as e:
-        raise ExplainError(f"The Claude API rejected the request: {e.message}") from e
-    except anthropic.APIStatusError as e:
-        raise ExplainError(f"Claude API error {e.status_code}; retry later.") from e
-    except anthropic.APIConnectionError as e:
-        raise ExplainError("Could not reach the Claude API; check your internet connection.") from e
-    except anthropic.AnthropicError as e:
-        raise ExplainError(f"Could not call the Claude API: {e}") from e
-    except TypeError as e:
-        # The SDK raises TypeError when it cannot resolve any credentials.
-        raise ExplainError(f"Could not set up the Claude API client: {e}") from e
-
-    log.debug("Claude request id: %s", response._request_id)
-    if response.stop_reason == "refusal":
-        raise ExplainError("Claude declined this request. Try again, or review fewer moments.")
-    if response.stop_reason == "max_tokens":
-        raise ExplainError("Claude's answer was cut off. Review fewer moments with --max-moments.")
-    try:
-        data = json.loads(_final_text(response.content))
-    except json.JSONDecodeError as e:
-        raise ExplainError("Claude returned malformed JSON.") from e
-    return data, response.usage.input_tokens, response.usage.output_tokens
+        return json.loads(text)
+    except (ValueError, RecursionError) as e:
+        raise UnusableAnswer(f"{model} returned malformed JSON.") from e
 
 
-def _to_review(data: dict, moments: list[CriticalMoment], tokens_in: int, tokens_out: int) -> Review:
+def _clean(text: str) -> str:
+    # JSON can hold half of a surrogate pair, which cannot be written to a file or an email.
+    return text.encode("utf-8", "replace").decode("utf-8").strip()
+
+
+TEXT_FIELDS = ("headline", "why_played_move_is_worse", "idea_behind_better_move", "lesson")
+
+
+def _to_review(data: Any, model: str, moments: list[CriticalMoment], tokens_in: int, tokens_out: int) -> Review:
+    """Keep every complete entry that matches a requested moment; say so in the log when some are missing."""
+    if not isinstance(data, dict):
+        raise UnusableAnswer(f"{model} returned JSON in the wrong shape.")
     by_ply = {m.ply: m for m in moments}
+    items = data.get("moments")
     explanations: dict[int, Explanation] = {}
-    for item in data.get("moments", []):
-        moment = by_ply.get(item.get("ply"))
+    for item in items if isinstance(items, list) else []:
+        ply = item.get("ply") if isinstance(item, dict) else None
+        moment = by_ply.get(ply) if isinstance(ply, (int, float)) else None
         if moment is None:
             continue
-        explanation = Explanation(
-            ply=moment.ply,
-            headline=item["headline"].strip(),
-            why=item["why_played_move_is_worse"].strip(),
-            idea=item["idea_behind_better_move"].strip(),
-            lesson=item["lesson"].strip(),
-        )
+        texts = [item.get(name) for name in TEXT_FIELDS]
+        if not all(isinstance(text, str) for text in texts) or not texts[1].strip():
+            continue
+        explanation = Explanation(moment.ply, *(_clean(text) for text in texts))
         explanation.unverified_moves = unknown_moves(explanation.text, moment.allowed_moves)
         explanations[moment.ply] = explanation
-    return Review(MODEL, [m.ply for m in moments], data.get("summary", "").strip(), explanations, tokens_in, tokens_out)
+    if not explanations:
+        raise UnusableAnswer(f"{model} returned no usable explanations.")
+    missing = [f"{m.move_label}{m.played_san}" for m in moments if m.ply not in explanations]
+    if missing:
+        log.warning("%s left out %s; the page shows engine facts there instead", model, ", ".join(missing))
+    summary = data.get("summary")
+    summary = _clean(summary) if isinstance(summary, str) else ""
+    return Review(model, [m.ply for m in moments], summary, explanations, tokens_in, tokens_out)
 
 
 def _problems(review: Review) -> list[str]:
@@ -268,15 +212,16 @@ def explain_moments(
     moments: list[CriticalMoment],
     ctx: GameContext,
     *,
+    model: str = DEFAULT_MODEL,
     effort: str = "high",
-    client: anthropic.Anthropic | None = None,
+    client: Any = None,
 ) -> Review:
-    """One Claude call for the whole game. Retries once if an explanation names moves outside the engine lines."""
+    """One model call for the whole game. Retries once if an explanation names moves outside the engine lines."""
     if not moments:
-        return Review(MODEL, [], "No significant mistakes in this game.", {})
+        return Review(model, [], "No significant mistakes in this game.", {})
     prompt = build_prompt(moments, ctx)
-    data, tokens_in, tokens_out = _call(client, prompt, effort)
-    review = _to_review(data, moments, tokens_in, tokens_out)
+    data, tokens_in, tokens_out = _call(model, prompt, effort, client)
+    review = _to_review(data, model, moments, tokens_in, tokens_out)
 
     bad = _problems(review)
     if bad:
@@ -285,15 +230,17 @@ def explain_moments(
             f"\n\nA previous draft mentioned moves that are not in the lines provided ({', '.join(bad)}). "
             "Only use moves from each moment's own lines."
         )
-        data, more_in, more_out = _call(client, prompt + note, effort)
-        retry = _to_review(data, moments, tokens_in + more_in, tokens_out + more_out)
-        if len(_problems(retry)) <= len(bad):
-            review = retry
+        try:
+            data, more_in, more_out = _call(model, prompt + note, effort, client)
+            retry = _to_review(data, model, moments, tokens_in + more_in, tokens_out + more_out)
+        except ExplainError as e:
+            # The first answer is paid for and usable, so keep it; the page flags the moves in question.
+            log.warning("The second attempt failed (%s); keeping the first answer", e)
         else:
-            review.input_tokens, review.output_tokens = retry.input_tokens, retry.output_tokens
+            if len(_problems(retry)) <= len(bad) and len(retry.explanations) >= len(review.explanations):
+                review = retry
+            else:
+                review.input_tokens, review.output_tokens = retry.input_tokens, retry.output_tokens
 
-    log.info(
-        "Claude used %d input and %d output tokens (about $%.2f at list price)",
-        review.input_tokens, review.output_tokens, review.estimated_cost_usd,
-    )
+    log.info("%s", models.usage_note(model, review.input_tokens, review.output_tokens))
     return review
