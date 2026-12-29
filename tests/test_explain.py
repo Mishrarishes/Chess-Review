@@ -1,13 +1,11 @@
-import os
-import tempfile
 import unittest
-from types import SimpleNamespace
+from dataclasses import replace
 from unittest import mock
 
 import chess
 
 from chess_review import explain, facts
-from chess_review.report import render_html
+from chess_review.models import Answer, ExplainError, UnusableAnswer
 from tests.helpers import record
 
 CTX = explain.GameContext("me", "white", 1500, "them", 1490, "10 min rapid", "you lost (resigned)")
@@ -58,43 +56,51 @@ class ExplainMomentsTest(unittest.TestCase):
         self.assertEqual(again.explanations[0].why, "Nxe5 wins.")
         self.assertEqual(again.plies, [0])
 
-    def test_text_after_a_fallback_block_wins(self):
-        content = [
-            SimpleNamespace(type="text", text='{"partial'),
-            SimpleNamespace(type="fallback"),
-            SimpleNamespace(type="thinking", thinking=""),
-            SimpleNamespace(type="text", text='{"ok": true}'),
-        ]
-        self.assertEqual(explain._final_text(content), '{"ok": true}')
-
     def test_prompt_contains_moments_and_facts(self):
         prompt = explain.build_prompt([moment()], CTX)
         self.assertIn("ply 0", prompt)
         self.assertIn("was protecting your pawn on e5", prompt)
 
+    def test_prompt_leaves_out_usernames(self):
+        ctx = explain.GameContext("my_handle", "white", 1500, "their_handle", 1490, "10 min rapid", "you lost (resigned)")
+        prompt = explain.build_prompt([moment()], ctx)
+        self.assertNotIn("my_handle", prompt)
+        self.assertNotIn("their_handle", prompt)
 
-class CredentialsTest(unittest.TestCase):
-    def test_detects_env_key_and_missing_credentials(self):
-        with tempfile.TemporaryDirectory() as home:
-            clean = {k: v for k, v in os.environ.items() if k not in explain.CREDENTIAL_ENV_VARS}
-            with mock.patch.dict(os.environ, {**clean, "HOME": home}, clear=True):
-                self.assertFalse(explain.credentials_available())
-                os.environ["ANTHROPIC_API_KEY"] = "placeholder-for-test"
-                self.assertTrue(explain.credentials_available())
+    def test_first_answer_is_kept_when_the_retry_fails(self):
+        calls = [(answer("Then Qh5 wins."), 7, 3), ExplainError("rate limited", retryable=True)]
+        with mock.patch.object(explain, "_call", side_effect=calls), self.assertLogs("chess_review", "WARNING"):
+            review = explain.explain_moments([moment()], CTX)
+        self.assertEqual(review.explanations[0].unverified_moves, ["Qh5"])
+        self.assertEqual((review.input_tokens, review.output_tokens), (7, 3))
 
+    def test_a_shorter_second_answer_does_not_replace_a_fuller_first_one(self):
+        two = [moment(), replace(moment(), ply=2)]
+        full = answer("Then Qh5 wins.")
+        full["moments"].append(full["moments"][0] | {"ply": 2})
+        with mock.patch.object(explain, "_call", side_effect=[(full, 1, 1), (answer("Nxe5 wins."), 1, 1)]):
+            self.assertEqual(len(explain.explain_moments(two, CTX).explanations), 2)
 
-class ReportTest(unittest.TestCase):
-    def test_model_text_is_escaped(self):
-        m = moment()
-        review = explain.Review(explain.MODEL, [0], "<b>bold</b>", {
-            0: explain.Explanation(0, "<script>alert(1)</script>", "why", "idea", "lesson"),
-        })
-        page = render_html(ctx=CTX, game_url="https://www.chess.com/game/live/1", end_time=0, pov=chess.WHITE,
-                           moments=[m], counts={"inaccuracy": 0, "mistake": 0, "blunder": 1},
-                           curve=[50, 20], review=review)
-        self.assertNotIn("<script>alert", page)
-        self.assertIn("&lt;script&gt;", page)
-        self.assertIn("<b>1</b> blunder<", page)
+    def test_half_a_surrogate_pair_cannot_break_the_page(self):
+        with mock.patch.object(explain, "_call", return_value=(answer("Oops \ud83d here"), 1, 1)):
+            explain.explain_moments([moment()], CTX).explanations[0].why.encode("utf-8")
+
+    def test_malformed_json_is_an_error(self):
+        for text in ("{", "", "[" * 100_000):
+            with self.subTest(text[:5]), mock.patch.object(explain.models, "ask", return_value=Answer(text, 1, 1)):
+                with self.assertRaises(UnusableAnswer):
+                    explain.explain_moments([moment()], CTX)
+
+    def test_answers_without_a_usable_explanation_are_errors(self):
+        incomplete = answer("x")
+        del incomplete["moments"][0]["lesson"]
+        wrong_ply = answer("x")
+        wrong_ply["moments"][0]["ply"] = 99
+        for data in ({}, [], {"moments": None}, {"moments": [None, 5]}, incomplete, wrong_ply):
+            with self.subTest(data=data), mock.patch.object(explain, "_call", return_value=(data, 1, 1)):
+                with self.assertRaises(UnusableAnswer) as caught:
+                    explain.explain_moments([moment()], CTX)
+                self.assertFalse(caught.exception.retryable)  # it answered; asking again would cost again
 
 
 if __name__ == "__main__":

@@ -104,7 +104,11 @@ def analyse_game(
     base_time: float | None = None,
     increment: float = 0.0,
 ) -> list[PlyRecord]:
-    """Analyse every position of the main line. The player's own turns get `multipv` candidate lines."""
+    """Analyse every position of the main line. The player's own turns get `multipv` candidate lines.
+
+    Without a `base_time` the clock values in the game are left out: in daily games chess.com writes the time spent on
+    each move there instead of the time left.
+    """
     if seconds <= 0 or multipv < 1:
         raise ValueError("seconds must be > 0 and multipv >= 1")
     nodes = list(game.mainline())
@@ -144,7 +148,7 @@ def analyse_game(
     last_clock: dict[chess.Color, float | None] = {chess.WHITE: base_time, chess.BLACK: base_time}
     for i, node in enumerate(nodes):
         color = boards[i].turn
-        clock = node.clock()
+        clock = node.clock() if base_time is not None else None
         spent = None
         if clock is not None and last_clock[color] is not None:
             spent = max(0.0, last_clock[color] - clock + increment)
